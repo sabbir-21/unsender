@@ -35,7 +35,6 @@ const LOADING_QUERY = '[role="main"] svg[aria-valuetext="Loading..."], [role="pr
 const STATUS = { CONTINUE: 'continue', ERROR: 'error', COMPLETE: 'complete' };
 
 let DELAY = 5;
-const RUNNER_COUNT = 2000;
 const DEBUG_MODE = false; 
 
 const currentURL = location.protocol + '//' + location.host + location.pathname;
@@ -57,7 +56,9 @@ function sleep(ms) {
 }
 
 function getScroller() {
-  if (scrollerCache) return scrollerCache;
+  // Facebook re-renders the chat often; drop the cache if the element was removed
+  if (scrollerCache && scrollerCache.isConnected) return scrollerCache;
+  scrollerCache = null;
 
   let el = document.querySelector('div[data-message-id]');
   while (el) {
@@ -225,37 +226,64 @@ async function unsendAllVisibleMessages() {
   }
 
   const scroller_ = getScroller();
-  await sleep(CONFIG.SCROLL_WAIT_DELAY); 
-  if (!scroller_ || scroller_.scrollTop === 0) {
-    return { status: STATUS.COMPLETE };
-  }
+  await sleep(CONFIG.SCROLL_WAIT_DELAY);
 
-  let loader = null;
+  // Scroll to the very top to trigger loading of older messages
   scroller_.scrollTop = 0;
-
-  for (let i = 0; i < 5; ++i) {
+  for (let i = 0; i < 10; ++i) {
     await sleep(1000);
-    loader = document.querySelector(LOADING_QUERY);
-    if (!loader) break;
+    if (!document.querySelector(LOADING_QUERY)) break;
   }
 
-  return { status: STATUS.CONTINUE, data: Math.max(1000, DELAY * 1000) }; 
+  // Only report "at top" — the runner decides when it is really finished,
+  // after several consecutive passes where nothing new loaded.
+  const atTop = scroller_.scrollTop === 0 && !document.querySelector(LOADING_QUERY);
+  return {
+    status: STATUS.CONTINUE,
+    atTop,
+    data: Math.max(1000, DELAY * 1000),
+  };
 }
 
-async function deleteAllRunner(count) {
-  console.log('Starting delete all runner removal for N iterations: ', count);
-  for (let i = 0; i < count; ++i) {
-    console.log('Running count:', i);
-    const sleepTime = await unsendAllVisibleMessages();
-    if (sleepTime.status === STATUS.CONTINUE) {
-      await sleep(sleepTime.data);
-    } else if (sleepTime.status === STATUS.COMPLETE) {
-      return STATUS.COMPLETE;
-    } else {
-      return STATUS.ERROR;
+let stopRequested = false;
+const TOP_CONFIRMATIONS_NEEDED = 5; // consecutive passes at the top with nothing left before finishing
+
+async function deleteAllRunner() {
+  console.log('Starting delete runner (runs until the first message is reached).');
+  let i = 0;
+  let topStreak = 0;
+  let lastHeight = -1;
+
+  while (!stopRequested) {
+    console.log('Running count:', i++);
+    try {
+      const result = await unsendAllVisibleMessages();
+      const scroller_ = getScroller();
+      const height = scroller_.scrollHeight;
+      const remaining = (await getAllMessages()).length;
+
+      if (result.atTop && remaining === 0 && height === lastHeight) {
+        topStreak++;
+        console.log(`At top, nothing new loaded (${topStreak}/${TOP_CONFIRMATIONS_NEEDED})`);
+        if (topStreak >= TOP_CONFIRMATIONS_NEEDED) {
+          return STATUS.COMPLETE;
+        }
+      } else {
+        topStreak = 0;
+      }
+      lastHeight = height;
+
+      await sleep(result.data);
+    } catch (err) {
+      // Never let a single failure kill the loop — reset and keep going
+      console.log('Error in iteration, retrying: ' + (err && err.message));
+      scrollerCache = null;
+      document.body.click();
+      await sleep(2000);
     }
   }
-  console.log('Completed run.');
+
+  console.log('Stopped by user.');
   return STATUS.CONTINUE;
 }
 
@@ -282,7 +310,11 @@ function hijackLog() {
   const oldLog = console.log;
   console.log = function () {
     oldLog.apply(console, arguments);
-    log.innerText += '\n' + Array.from(arguments).join(' ');
+    // Keep only the last 200 lines so the log box never slows the page down
+    const line = document.createElement('div');
+    line.textContent = Array.from(arguments).join(' ');
+    log.appendChild(line);
+    while (log.childNodes.length > 200) log.removeChild(log.firstChild);
     log.scrollTop = log.scrollHeight;
   };
   return log;
@@ -291,9 +323,11 @@ function hijackLog() {
 async function removeHandler() {
   hijackLog();
   DELAY = localStorage.getItem(delayKey) ?? DELAY;
-  await sleep(2000); 
+  await sleep(2000);
 
-  const status = await deleteAllRunner(RUNNER_COUNT);
+  stopRequested = false;
+  localStorage.setItem(continueKey, true); // resume automatically if the page reloads
+  const status = await deleteAllRunner();
 
   if (status === STATUS.COMPLETE) {
     localStorage.removeItem(continueKey);
@@ -302,9 +336,9 @@ async function removeHandler() {
     alert('Successfully cleared all messages!');
     return null;
   } else if (status === STATUS.CONTINUE) {
-    console.log('Completed runner iteration but did not finish removal.');
-    localStorage.setItem(continueKey, true);
-    return alert('Reload');
+    localStorage.removeItem(continueKey);
+    console.log('Removal stopped.');
+    return null;
   }
 
   console.log('Failed to complete removal.');
@@ -353,6 +387,7 @@ if (typeof Node === 'function' && Node.prototype) {
         removeHandler();
       }
     } else if (msg.action === 'STOP') {
+      stopRequested = true;
       localStorage.removeItem(continueKey);
     } else if (msg.action === 'UPDATE_DELAY') {
       console.log('Setting delay to', msg.data, 'seconds');
